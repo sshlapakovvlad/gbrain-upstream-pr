@@ -2677,6 +2677,17 @@ async function checkSubagentCapability(engine: BrainEngine): Promise<Check> {
       const chatModel = cfg?.chat_model;
       const { isAnthropicProvider } = await import('../core/model-config.ts');
       if (chatModel && !isAnthropicProvider(chatModel) && !process.env.ANTHROPIC_API_KEY) {
+        const gatewayLoopRaw = await engine.getConfig('agent.use_gateway_loop').catch(() => null);
+        const gatewayLoopEnabled = gatewayLoopRaw === 'true';
+        if (gatewayLoopEnabled) {
+          return {
+            name: 'subagent_capability',
+            status: 'ok',
+            message:
+              `chat_model is "${chatModel}" (non-Anthropic), ANTHROPIC_API_KEY is not set, ` +
+              `and agent.use_gateway_loop=true — subagent jobs route through the configured chat provider.`,
+          };
+        }
         return {
           name: 'subagent_capability',
           status: 'warn',
