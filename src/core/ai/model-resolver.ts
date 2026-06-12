@@ -123,6 +123,7 @@ export function assertTouchpoint(
     );
   }
   const supportedModels = tp.models ?? [];
+  if (supportedModels.includes('dynamic')) return;
   if (supportedModels.length > 0 && !supportedModels.includes(modelId)) {
     // Non-fatal: providers like ollama/litellm accept arbitrary model ids. We only warn for native providers.
     if (recipe.tier === 'native') {

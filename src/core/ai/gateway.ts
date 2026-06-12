@@ -51,6 +51,7 @@ import type { BrainEngine } from '../engine.ts';
 import { dimsProviderOptions } from './dims.ts';
 import { hasAnthropicKey } from './anthropic-key.ts';
 import { AIConfigError, AITransientError, normalizeAIError } from './errors.ts';
+import { openAICodexChat, openAICodexJson } from './openai-codex/adapter.ts';
 import { runGuardrails, hasGuardrails, type GuardrailHook } from '../guardrails.ts';
 
 // ---- Gateway-wide AI-HTTP timeout (v0.42.20.0, #1762/#1775) ----
@@ -1139,6 +1140,10 @@ function instantiateEmbedding(recipe: Recipe, modelId: string, cfg: AIGatewayCon
       throw new AIConfigError(
         `Anthropic has no embedding model. Use openai or google for embeddings.`,
       );
+    case 'native-openai-codex':
+      throw new AIConfigError(
+        `OpenAI Codex OAuth has no embedding model. Use the existing embedding provider for embeddings.`,
+      );
     case 'openai-compatible': {
       // D12=A: unified auth via Recipe.resolveAuth (or default).
       const auth = applyResolveAuth(recipe, cfg, 'embedding');
@@ -2040,6 +2045,8 @@ function instantiateExpansion(recipe: Recipe, modelId: string, cfg: AIGatewayCon
       if (!apiKey) throw new AIConfigError(`Anthropic expansion requires ANTHROPIC_API_KEY.`, recipe.setup_hint);
       return createAnthropic({ apiKey }).languageModel(modelId);
     }
+    case 'native-openai-codex':
+      throw new AIConfigError('OpenAI Codex expansion is handled by the native Codex adapter.');
     case 'openai-compatible': {
       // D12=A: unified auth via Recipe.resolveAuth (or default).
       const auth = applyResolveAuth(recipe, cfg, 'expansion');
@@ -2059,6 +2066,20 @@ const ExpansionSchema = z.object({
   queries: z.array(z.string()).min(1).max(5),
 });
 
+const ExpansionJsonSchema = {
+  type: 'object',
+  properties: {
+    queries: {
+      type: 'array',
+      minItems: 1,
+      maxItems: 5,
+      items: { type: 'string' },
+    },
+  },
+  required: ['queries'],
+  additionalProperties: false,
+} as const;
+
 /**
  * Expand a search query into up to 4 related queries.
  * Returns the original query PLUS expansions. On failure, returns just the original.
@@ -2076,20 +2097,48 @@ export async function expand(query: string): Promise<string[]> {
   });
 
   try {
-    const { model, recipe, modelId } = await resolveExpansionProvider(getExpansionModel());
+    const prompt = [
+      'Rewrite the search query below into 3-4 different, related queries that would help find relevant documents.',
+      'Return ONLY the JSON object. Do NOT include the original query in the result.',
+      'Each rewrite should emphasize different aspects, synonyms, or framings.',
+      '',
+      `Query: ${query}`,
+    ].join('\n');
+    const expansionModel = getExpansionModel();
+    const resolved = resolveRecipe(expansionModel);
+    assertTouchpoint(
+      resolved.recipe,
+      'expansion',
+      resolved.parsed.modelId,
+      getExtendedModelsForProvider(resolved.parsed.providerId),
+    );
+    if (resolved.recipe.implementation === 'native-openai-codex') {
+      const result = await openAICodexJson<{ queries: string[] }>({
+        model: resolved.parsed.modelId,
+        prompt,
+        schemaName: 'query_expansions',
+        schema: ExpansionJsonSchema,
+        abortSignal: withDefaultTimeout(undefined, AI_CHAT_TIMEOUT_MS),
+      });
+      const expansions = result.object?.queries ?? [];
+      const seen = new Set<string>();
+      const all = [query, ...expansions].filter(q => {
+        const k = q.toLowerCase().trim();
+        if (seen.has(k)) return false;
+        seen.add(k);
+        return !!q.trim();
+      });
+      return all;
+    }
+
+    const { model, recipe, modelId } = await resolveExpansionProvider(expansionModel);
     const result = await generateObject({
       model,
       schema: ExpansionSchema,
       // v0.42.20.0 (codex P0) — expansion had NO abortSignal; same stalled-socket
       // class as chat. Default the chat timeout.
       abortSignal: withDefaultTimeout(undefined, AI_CHAT_TIMEOUT_MS),
-      prompt: [
-        'Rewrite the search query below into 3-4 different, related queries that would help find relevant documents.',
-        'Return ONLY the JSON object. Do NOT include the original query in the result.',
-        'Each rewrite should emphasize different aspects, synonyms, or framings.',
-        '',
-        `Query: ${query}`,
-      ].join('\n'),
+      prompt,
     });
 
     const expansions = result.object?.queries ?? [];
@@ -2412,6 +2461,8 @@ function instantiateChat(recipe: Recipe, modelId: string, cfg: AIGatewayConfig):
       if (!apiKey) throw new AIConfigError(`Anthropic chat requires ANTHROPIC_API_KEY.`, recipe.setup_hint);
       return createAnthropic({ apiKey }).languageModel(modelId);
     }
+    case 'native-openai-codex':
+      throw new AIConfigError('OpenAI Codex chat is handled by the native Codex adapter.');
     case 'openai-compatible': {
       // D12=A: unified auth via Recipe.resolveAuth (or default).
       const auth = applyResolveAuth(recipe, cfg, 'chat');
@@ -2613,7 +2664,56 @@ export async function chat(opts: ChatOpts): Promise<ChatResult> {
     }
   }
 
+  let _budgetRecorded = false;
+  const _recordBudget = (modelLabel: string, inputTokens: number, outputTokens: number): void => {
+    if (!tracker || _budgetRecorded) return;
+    _budgetRecorded = true;
+    try {
+      tracker.record({
+        modelId: modelLabel,
+        inputTokens,
+        outputTokens,
+        label: 'gateway.chat',
+      });
+    } catch {
+      // BudgetExhausted (TX1) raised here; surface via next reserve()
+    }
+  };
+
   const modelStr = modelStrEarly;
+  const resolvedChat = resolveRecipe(modelStr);
+  assertTouchpoint(
+    resolvedChat.recipe,
+    'chat',
+    resolvedChat.parsed.modelId,
+    getExtendedModelsForProvider(resolvedChat.parsed.providerId),
+  );
+  if (resolvedChat.recipe.implementation === 'native-openai-codex') {
+    try {
+      const result = await openAICodexChat({
+        model: resolvedChat.parsed.modelId,
+        system: opts.system,
+        messages: opts.messages,
+        tools: opts.tools,
+        maxTokens: opts.maxTokens,
+        abortSignal: withDefaultTimeout(opts.abortSignal, AI_CHAT_TIMEOUT_MS),
+      });
+      _recordBudget(result.model, result.usage.input_tokens, result.usage.output_tokens);
+      return result;
+    } catch (err) {
+      const fallback = _extractUsageFromError(err, {
+        inputTokens: estimatedInputTokens,
+        outputTokens: maxOutputTokens,
+      });
+      _recordBudget(
+        `${resolvedChat.recipe.id}:${resolvedChat.parsed.modelId}`,
+        fallback.inputTokens,
+        fallback.outputTokens,
+      );
+      throw normalizeAIError(err, `chat(${resolvedChat.recipe.id}:${resolvedChat.parsed.modelId})`);
+    }
+  }
+
   const { model, recipe, modelId } = await resolveChatProvider(modelStr);
 
   const supportsCache = recipe.touchpoints.chat?.supports_prompt_cache === true;
@@ -2639,22 +2739,6 @@ export async function chat(opts: ChatOpts): Promise<ChatResult> {
   if (useCache) {
     providerOptions.anthropic = { cacheControl: { type: 'ephemeral' } };
   }
-
-  let _budgetRecorded = false;
-  const _recordBudget = (modelLabel: string, inputTokens: number, outputTokens: number): void => {
-    if (!tracker || _budgetRecorded) return;
-    _budgetRecorded = true;
-    try {
-      tracker.record({
-        modelId: modelLabel,
-        inputTokens,
-        outputTokens,
-        label: 'gateway.chat',
-      });
-    } catch {
-      // BudgetExhausted (TX1) raised here; surface via next reserve()
-    }
-  };
 
   try {
     const result = await generateText({

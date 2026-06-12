@@ -1,9 +1,9 @@
 /**
  * v0.28: `gbrain think` — INTENT → GATHER → SYNTHESIZE → (optional) COMMIT.
  *
- * v0.28.0 ships the full pipeline. The Anthropic call is dependency-injected
- * (MessagesClient interface) so tests can stub it without an API key. Live
- * runs require ANTHROPIC_API_KEY in the environment.
+ * v0.28.0 ships the full pipeline. The LLM call is dependency-injected
+ * (MessagesClient interface) so tests can stub it without provider credentials.
+ * Live runs route through the configured gateway chat provider.
  *
  * --rounds scaffolding: round 1 is the only round actually exercised in
  * v0.28. Round N+1 fed by gaps from round N is the v0.29 follow-up; the
@@ -59,7 +59,7 @@ export interface RunThinkOpts {
   until?: string;
   /** When set, MCP-bound calls forward this to the gather phase (server-side filter). */
   takesHoldersAllowList?: string[];
-  /** Inject an LLM client (for tests). Defaults to a fresh Anthropic SDK client. */
+  /** Inject an LLM client (for tests). Defaults to the configured gateway chat provider. */
   client?: ThinkLLMClient;
   /** Inject a question-embedding function. When omitted, vector takes search is skipped. */
   embedQuestion?: (q: string) => Promise<Float32Array | null>;
@@ -428,10 +428,10 @@ export async function runThink(
     // Build a ThinkLLMClient. Three sources, in priority order:
     //   1. opts.client (test injection — preserved as test seam)
     //   2. Gateway adapter (routes through gateway.chat() — picks up
-    //      anthropic_api_key from gbrain config OR env, gateway rate-leases,
-    //      retry, prompt caching, the canonical seam per CLAUDE.md)
+    //      configured provider credentials, gateway rate-leases, retry,
+    //      prompt caching, the canonical seam per CLAUDE.md)
     //   3. Graceful fallback ("no LLM available" stub) — when gateway is
-    //      unconfigured AND no env var is set, return without throwing.
+    //      unavailable, return without throwing.
     //
     // Pre-v0.36, this code path constructed `new Anthropic()` directly.
     // That bypassed gateway config (gbrain config set anthropic_api_key)
@@ -439,11 +439,11 @@ export async function runThink(
     // Closes #952 (think over MCP returns "no LLM available").
     const client = opts.client ?? await tryBuildGatewayClient(modelUsed, { explicitModel: opts.modelExplicit });
     if (!client) {
-      warnings.push('NO_ANTHROPIC_API_KEY');
+      warnings.push('NO_CHAT_PROVIDER');
       // Degrade gracefully: return the gather without synthesis. Better than throwing.
       return {
         question: opts.question,
-        answer: '(no LLM available — set ANTHROPIC_API_KEY or pass `client`)',
+        answer: '(no LLM available — configure a gateway chat model/provider with gbrain config or pass `client`)',
         citations: [],
         gaps: ['no LLM available; gather succeeded but synthesis skipped'],
         pagesGathered: gather.pages.length,
@@ -748,7 +748,7 @@ function buildGracefulMessage(modelStr: string): {
     type: 'message',
     role: 'assistant',
     model: modelStr,
-    content: [{ type: 'text', text: '(no LLM available — set anthropic_api_key via gbrain config or ANTHROPIC_API_KEY env)' }],
+    content: [{ type: 'text', text: '(no LLM available — configure the selected gateway chat provider with gbrain config and try again)' }],
     usage: { input_tokens: 0, output_tokens: 0 },
     stop_reason: 'end_turn',
   };

@@ -22,6 +22,7 @@ export type Implementation =
   | 'native-openai'
   | 'native-google'
   | 'native-anthropic'
+  | 'native-openai-codex'
   | 'openai-compatible';
 
 export interface EmbeddingTouchpoint {

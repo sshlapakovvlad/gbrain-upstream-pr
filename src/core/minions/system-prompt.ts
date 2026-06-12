@@ -69,6 +69,10 @@ export function buildSystemPrompt(
  *   describe file contents, hypothetical shell output, or planned database
  *   writes in prose. Call the tool.
  *
+ *   Use only the registered tool names listed below. Do not invent tool names
+ *   or call built-in browser, web, shell, code, or file tools unless they are
+ *   explicitly listed.
+ *
  *   - `tool_name` — usage_hint (when present)
  *   - `tool_name` (when no usage_hint)
  *   ...
@@ -100,6 +104,10 @@ export function renderToolPreamble(toolDefs: ToolDef[]): string {
     'You have the following tools available. Reach for them by default — do NOT',
     'describe file contents, hypothetical shell output, or planned database',
     'writes in prose. Call the tool.',
+    '',
+    'Use only the registered tool names listed below. Do not invent tool names',
+    'or call built-in browser, web, shell, code, or file tools unless they are',
+    'explicitly listed.',
     '',
     ...lines,
     '',

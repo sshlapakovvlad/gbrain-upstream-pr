@@ -2,8 +2,8 @@
  * v0.28: `gbrain think <question>` CLI.
  *
  * Thin wrapper around runThink + persistSynthesis. Local CLI = remote=false,
- * so --save and --take are honored. Reads ANTHROPIC_API_KEY from the env;
- * degrades to gather-only output with a warning if missing.
+ * so --save and --take are honored. Uses the configured gateway chat provider;
+ * degrades to gather-only output with a warning if no provider is available.
  */
 import type { BrainEngine } from '../core/engine.ts';
 import { runThink, persistSynthesis } from '../core/think/index.ts';
@@ -43,9 +43,10 @@ the synthesis page is persisted AND printed. If --save is given but no synthesis
 was produced (no LLM available, or empty result), nothing is saved and the command
 exits non-zero.
 
-Set ANTHROPIC_API_KEY (or run: gbrain config set anthropic_api_key ...) to run
-real synthesis. Without it AND without --save, the gather phase still runs and
-prints what would have been the input (exit 0).
+Configure a chat provider, for example with provider login/setup and
+gbrain config set models.think <provider:model>, to run real synthesis. Without
+a usable provider AND without --save, the gather phase still runs and prints
+what would have been the input (exit 0).
 `);
     return;
   }

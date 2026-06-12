@@ -5,14 +5,39 @@
  * users can verify provider setup before `gbrain init`.
  */
 
+import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { listRecipes, getRecipe } from '../core/ai/recipes/index.ts';
 import { configureGateway, embedOne, isAvailable as gwIsAvailable, chat as gwChat } from '../core/ai/gateway.ts';
 import { probeOllama, probeLMStudio } from '../core/ai/probes.ts';
 import { loadConfig } from '../core/config.ts';
 import { AIConfigError, AITransientError } from '../core/ai/errors.ts';
+import { getOpenAICodexReadiness, type OpenAICodexReadiness } from '../core/ai/openai-codex/readiness.ts';
+import { defaultTokenStore, FileTokenStore, redactTokenLike } from '../core/ai/openai-codex/token-store.ts';
+import { buildAuthorizationUrl, createPkcePair } from '../core/ai/openai-codex/oauth.ts';
+import { discoverOpenAICodexModels } from '../core/ai/openai-codex/model-discovery.ts';
+import { readModelCacheOrNull, writeModelCache, type OpenAICodexModelCache } from '../core/ai/openai-codex/model-cache.ts';
+import { OpenAICodexTokenManager } from '../core/ai/openai-codex/token-manager.ts';
+import {
+  OPENAI_CODEX_AUTH_EXTRA_PARAMS,
+  OPENAI_CODEX_AUTHORIZATION_ENDPOINT,
+  OPENAI_CODEX_CLIENT_ID,
+  OPENAI_CODEX_CLIENT_VERSION,
+  OPENAI_CODEX_DEFAULT_SCOPES,
+  OPENAI_CODEX_MODELS_ENDPOINT,
+  OPENAI_CODEX_REGISTERED_CALLBACK_PORT,
+  OPENAI_CODEX_REGISTERED_REDIRECT_PATH,
+  OPENAI_CODEX_TOKEN_ENDPOINT,
+} from '../core/ai/openai-codex/constants.ts';
+import {
+  createLoopbackRedirectUri,
+  loginWithBrowserOpenAICodex,
+  waitForLoopbackOAuthCallback,
+} from '../core/ai/openai-codex/browser-login.ts';
 import type { Recipe } from '../core/ai/types.ts';
 
 const SCHEMA_VERSION = 1;
+const PILOT_OPENAI_CODEX_MODEL = 'gpt-5.5';
 
 type TouchpointFilter = 'embedding' | 'expansion' | 'chat';
 
@@ -26,6 +51,9 @@ interface ProviderOption {
   cost_per_1m_output_usd?: number;
   price_last_verified?: string;
   env_ready: boolean;
+  auth_status?: OpenAICodexReadiness['status'];
+  auth_hint?: string;
+  models_supported?: number;
   tier: 'native' | 'openai-compat';
   pros: string[];
   cons: string[];
@@ -58,7 +86,16 @@ export function envReady(recipe: Recipe, env: NodeJS.ProcessEnv = process.env): 
  * Returns the multi-line string (joined with `\n`). Callers handle stdout vs.
  * stderr routing themselves.
  */
-export function formatRecipeTable(recipes: Recipe[], env: NodeJS.ProcessEnv = process.env): string {
+export function formatOAuthStatus(status: OpenAICodexReadiness): string {
+  const models = status.models_supported !== undefined ? `, ${status.models_supported} models` : '';
+  return `${status.ready ? '✓' : '✗'} oauth ${status.status}${models}`;
+}
+
+export function formatRecipeTable(
+  recipes: Recipe[],
+  env: NodeJS.ProcessEnv = process.env,
+  oauthReadiness: Record<string, OpenAICodexReadiness> = {},
+): string {
   const rows: string[] = [];
   // Dynamic column width: longest recipe id + 1 space, floor at 14 (the
   // historical default). v0.40.6.1 introduced `llama-server-reranker` (21 chars)
@@ -74,8 +111,9 @@ export function formatRecipeTable(recipes: Recipe[], env: NodeJS.ProcessEnv = pr
     const hasEmbed = !!r.touchpoints.embedding && (r.touchpoints.embedding.models.length > 0);
     const hasExpand = !!r.touchpoints.expansion;
     const hasChat = !!r.touchpoints.chat && r.touchpoints.chat.models.length > 0;
-    const ready = envReady(r, env);
-    const status = ready ? '✓ ready' : `✗ missing ${r.auth_env?.required?.[0] ?? 'setup'}`;
+    const oauth = oauthReadiness[r.id];
+    const ready = oauth ? oauth.ready : envReady(r, env);
+    const status = oauth ? formatOAuthStatus(oauth) : (ready ? '✓ ready' : `✗ missing ${r.auth_env?.required?.[0] ?? 'setup'}`);
     rows.push(
       r.id.padEnd(idCol) +
       r.tier.padEnd(18) +
@@ -100,6 +138,10 @@ export async function runProviders(subcommand: string | undefined, args: string[
       return runEnv(args);
     case 'explain':
       return runExplain(args);
+    case 'login':
+      return runLogin(args);
+    case 'refresh':
+      return runRefresh(args);
     case undefined:
     case '--help':
     case '-h':
@@ -120,6 +162,8 @@ USAGE
   gbrain providers test [--touchpoint T] [--model ID]     Smoke-test configured (or specified) providers
   gbrain providers env <id>                               Show env vars required/optional for a provider
   gbrain providers explain [--json]                       Emit a provider choice matrix (agent-friendly)
+  gbrain providers login openai-codex [--no-open]         Browser OAuth login using localhost:1455 callback
+  gbrain providers refresh openai-codex [--json]          Refresh OpenAI Codex OAuth token + model cache
 
 TOUCHPOINTS
   --touchpoint embedding (default)  Probes embed_one("...")
@@ -129,14 +173,212 @@ EXAMPLES
   gbrain providers list
   gbrain providers test --model openai:text-embedding-3-large
   gbrain providers test --touchpoint chat --model anthropic:claude-haiku-4-5
+  gbrain providers test --touchpoint chat --model openai-codex:gpt-5.5
   gbrain providers test --touchpoint chat --model deepseek:deepseek-chat
+  gbrain providers login openai-codex --no-open --token-store file
+  gbrain providers refresh openai-codex
   gbrain providers env ollama
   gbrain providers explain --json
 `);
 }
 
-function runList(_args: string[]): void {
-  console.log(formatRecipeTable(listRecipes()));
+async function runList(_args: string[]): Promise<void> {
+  console.log(formatRecipeTable(listRecipes(), process.env, await providerOAuthReadiness()));
+}
+
+async function openUrlInBrowser(url: URL): Promise<void> {
+  const target = url.toString();
+  const command = process.platform === 'darwin'
+    ? { file: 'open', args: [target] }
+    : process.platform === 'win32'
+      ? { file: 'cmd', args: ['/c', 'start', '', target] }
+      : { file: 'xdg-open', args: [target] };
+  const child = spawn(command.file, command.args, { stdio: 'ignore', detached: true });
+  child.unref();
+}
+
+async function runLogin(args: string[]): Promise<void> {
+  const provider = args[0];
+  if (provider !== 'openai-codex') {
+    console.error('providers login currently supports only openai-codex');
+    process.exit(1);
+  }
+
+  const asJson = args.includes('--json') || args.includes('-j');
+  const dryRun = args.includes('--dry-run');
+  const noOpen = args.includes('--no-open');
+  const tokenStoreIdx = args.indexOf('--token-store');
+  const tokenStoreMode = tokenStoreIdx >= 0 ? args[tokenStoreIdx + 1] : undefined;
+  if (tokenStoreMode !== undefined && tokenStoreMode !== 'file' && tokenStoreMode !== 'default') {
+    console.error("--token-store must be 'default' or 'file'");
+    process.exit(1);
+  }
+
+  const authorizationEndpoint = process.env.OPENAI_CODEX_AUTHORIZATION_ENDPOINT ?? OPENAI_CODEX_AUTHORIZATION_ENDPOINT;
+  const tokenEndpoint = process.env.OPENAI_CODEX_TOKEN_ENDPOINT ?? OPENAI_CODEX_TOKEN_ENDPOINT;
+  const clientId = process.env.OPENAI_CODEX_CLIENT_ID ?? OPENAI_CODEX_CLIENT_ID;
+  const portIdx = args.indexOf('--port');
+  const port = portIdx >= 0 ? Number(args[portIdx + 1]) : OPENAI_CODEX_REGISTERED_CALLBACK_PORT;
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) {
+    console.error(`--port must be an integer in 1..65535 (got: ${args[portIdx + 1] ?? '<missing>'})`);
+    process.exit(1);
+  }
+  const defaultCodexEndpoints =
+    authorizationEndpoint === OPENAI_CODEX_AUTHORIZATION_ENDPOINT &&
+    tokenEndpoint === OPENAI_CODEX_TOKEN_ENDPOINT &&
+    clientId === OPENAI_CODEX_CLIENT_ID;
+  if (defaultCodexEndpoints && port !== OPENAI_CODEX_REGISTERED_CALLBACK_PORT) {
+    console.error(
+      `OpenAI Codex OAuth requires the registered loopback redirect ` +
+      `http://localhost:${OPENAI_CODEX_REGISTERED_CALLBACK_PORT}${OPENAI_CODEX_REGISTERED_REDIRECT_PATH}.`,
+    );
+    process.exit(1);
+  }
+
+  const redirect = {
+    host: 'localhost' as const,
+    port,
+    path: OPENAI_CODEX_REGISTERED_REDIRECT_PATH,
+  };
+  const redirectUri = createLoopbackRedirectUri(redirect);
+
+  if (dryRun) {
+    const pkce = await createPkcePair();
+    const authorizationUrl = buildAuthorizationUrl({
+      authorizationEndpoint,
+      clientId,
+      redirectUri,
+      state: randomUUID(),
+      codeChallenge: pkce.challenge,
+      scopes: OPENAI_CODEX_DEFAULT_SCOPES,
+      extraParams: OPENAI_CODEX_AUTH_EXTRA_PARAMS,
+    });
+    const payload = {
+      provider: 'openai-codex',
+      mode: 'dry-run',
+      redirect_uri: redirectUri,
+      authorization_url: authorizationUrl.toString(),
+      token_written: false,
+    };
+    if (asJson) {
+      console.log(JSON.stringify(payload, null, 2));
+      return;
+    }
+    console.log('OpenAI Codex OAuth dry-run');
+    console.log(`  Redirect URI: ${payload.redirect_uri}`);
+    console.log(`  Authorization URL: ${payload.authorization_url}`);
+    console.log('  Token written: no');
+    return;
+  }
+
+  const tokenStore = tokenStoreMode === 'file' ? new FileTokenStore() : defaultTokenStore();
+  try {
+    const result = await loginWithBrowserOpenAICodex({
+      authorizationEndpoint,
+      tokenEndpoint,
+      clientId,
+      scopes: OPENAI_CODEX_DEFAULT_SCOPES,
+      redirect,
+      tokenStore,
+      waitForCallback: waitForLoopbackOAuthCallback(),
+      extraAuthParams: OPENAI_CODEX_AUTH_EXTRA_PARAMS,
+      openBrowser: async url => {
+        console.error(`Open this URL: ${url.toString()}`);
+        if (!noOpen) await openUrlInBrowser(url);
+      },
+    });
+    const payload = {
+      provider: 'openai-codex',
+      mode: 'login',
+      redirect_uri: result.redirectUri,
+      token_written: true,
+      expires_at: result.token.expires_at,
+      token_type: result.token.token_type ?? 'Bearer',
+    };
+    if (asJson) {
+      console.log(JSON.stringify(payload, null, 2));
+      return;
+    }
+    console.log('OpenAI Codex OAuth login complete');
+    console.log(`  Redirect URI: ${payload.redirect_uri}`);
+    console.log('  Token written: yes');
+    console.log(`  Expires at: ${payload.expires_at}`);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.error(`OpenAI Codex OAuth login failed: ${redactTokenLike(msg)}`);
+    process.exit(2);
+  }
+}
+
+async function runRefresh(args: string[]): Promise<void> {
+  const provider = args[0];
+  if (provider !== 'openai-codex') {
+    console.error('providers refresh currently supports only openai-codex');
+    process.exit(1);
+  }
+
+  const asJson = args.includes('--json') || args.includes('-j');
+  const tokenStoreIdx = args.indexOf('--token-store');
+  const tokenStoreMode = tokenStoreIdx >= 0 ? args[tokenStoreIdx + 1] : undefined;
+  if (tokenStoreMode !== undefined && tokenStoreMode !== 'file' && tokenStoreMode !== 'default') {
+    console.error("--token-store must be 'default' or 'file'");
+    process.exit(1);
+  }
+
+  const tokenStore = tokenStoreMode === 'file' ? new FileTokenStore() : defaultTokenStore();
+  const tokenEndpoint = process.env.OPENAI_CODEX_TOKEN_ENDPOINT ?? OPENAI_CODEX_TOKEN_ENDPOINT;
+  const clientId = process.env.OPENAI_CODEX_CLIENT_ID ?? OPENAI_CODEX_CLIENT_ID;
+  const modelsEndpoint = process.env.OPENAI_CODEX_MODELS_ENDPOINT ?? OPENAI_CODEX_MODELS_ENDPOINT;
+  const manager = new OpenAICodexTokenManager({ tokenStore, tokenEndpoint, clientId });
+
+  try {
+    let token = await manager.getValidToken();
+    let cache;
+    try {
+      cache = await discoverOpenAICodexModels({
+        endpoint: `${modelsEndpoint}?client_version=${encodeURIComponent(OPENAI_CODEX_CLIENT_VERSION)}`,
+        accessToken: token.access_token,
+        accountId: token.account_id,
+        clientVersion: OPENAI_CODEX_CLIENT_VERSION,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!/HTTP\s+(401|403)\b/.test(msg)) throw err;
+      token = await manager.getValidToken({ forceRefresh: true });
+      cache = await discoverOpenAICodexModels({
+        endpoint: `${modelsEndpoint}?client_version=${encodeURIComponent(OPENAI_CODEX_CLIENT_VERSION)}`,
+        accessToken: token.access_token,
+        accountId: token.account_id,
+        clientVersion: OPENAI_CODEX_CLIENT_VERSION,
+      });
+    }
+
+    await writeModelCache(cache);
+    const payload = {
+      provider: 'openai-codex',
+      refreshed_at: cache.fetched_at,
+      models_supported: cache.supported_count,
+      models: cache.models.map(model => ({
+        slug: model.slug,
+        display_name: model.display_name,
+        supported_in_api: model.supported_in_api,
+      })),
+    };
+    if (asJson) {
+      console.log(JSON.stringify(payload, null, 2));
+      return;
+    }
+
+    console.log('OpenAI Codex model cache refreshed');
+    console.log(`  Supported models: ${payload.models_supported}`);
+    for (const model of payload.models) {
+      console.log(`  - ${model.slug}${model.display_name ? ` (${model.display_name})` : ''}`);
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.error(`OpenAI Codex provider refresh failed: ${redactTokenLike(msg)}`);
+    process.exit(2);
+  }
 }
 
 async function runTest(args: string[]): Promise<void> {
@@ -194,6 +436,11 @@ async function runTest(args: string[]): Promise<void> {
       });
     }
     void modelId; // intentionally unused but preserved for readability
+  }
+
+  const modelUnderTest = modelArg ?? configuredModelForTouchpoint(tpArg);
+  if (tpArg === 'chat' && modelUnderTest && isOpenAICodexModelId(modelUnderTest)) {
+    await reportOpenAICodexReadinessForTest(modelUnderTest);
   }
 
   if (!gwIsAvailable(tpArg)) {
@@ -274,6 +521,94 @@ function runEnv(args: string[]): void {
   }
 }
 
+function providerOAuthReadiness(): Promise<Record<string, OpenAICodexReadiness>> {
+  return getOpenAICodexReadiness()
+    .then(status => ({ 'openai-codex': status }))
+    .catch(err => ({
+      'openai-codex': {
+        status: 'not_logged_in' as const,
+        ready: false,
+        hint: `Unable to inspect openai-codex OAuth readiness: ${redactTokenLike(err instanceof Error ? err.message : String(err))}`,
+      },
+    }));
+}
+
+function splitProviderModelId(id: string): { providerId: string; modelId: string } | null {
+  const colon = id.indexOf(':');
+  const slash = id.indexOf('/');
+  const idx = colon >= 0 ? colon : slash;
+  if (idx <= 0) return null;
+  const providerId = id.slice(0, idx).trim().toLowerCase();
+  const modelId = id.slice(idx + 1).trim();
+  if (!providerId || !modelId) return null;
+  return { providerId, modelId };
+}
+
+function isOpenAICodexModelId(modelId: string): boolean {
+  return splitProviderModelId(modelId)?.providerId === 'openai-codex';
+}
+
+function configuredModelForTouchpoint(touchpoint: TouchpointFilter): string | undefined {
+  try {
+    const cfg = loadConfig();
+    return touchpoint === 'embedding' ? cfg?.embedding_model : cfg?.chat_model;
+  } catch {
+    return undefined;
+  }
+}
+
+async function readOpenAICodexCacheForCli(): Promise<OpenAICodexModelCache | null> {
+  try {
+    return await readModelCacheOrNull();
+  } catch {
+    return null;
+  }
+}
+
+function pickOpenAICodexModel(cache: OpenAICodexModelCache | null): string {
+  const supported = cache?.models.filter(m => m.supported_in_api).map(m => m.slug) ?? [];
+  return supported.includes(PILOT_OPENAI_CODEX_MODEL)
+    ? PILOT_OPENAI_CODEX_MODEL
+    : supported[0] ?? PILOT_OPENAI_CODEX_MODEL;
+}
+
+function optionAuthStatus(o: ProviderOption): string {
+  if (o.auth_status) {
+    const models = o.models_supported !== undefined ? `, ${o.models_supported} models` : '';
+    return `oauth ${o.auth_status}${models}`;
+  }
+  return o.env_ready ? 'ready' : 'not ready';
+}
+
+async function reportOpenAICodexReadinessForTest(modelId: string): Promise<void> {
+  const readiness = await getOpenAICodexReadiness().catch(err => ({
+    status: 'not_logged_in' as const,
+    ready: false,
+    hint: `Unable to inspect openai-codex OAuth readiness: ${redactTokenLike(err instanceof Error ? err.message : String(err))}`,
+  }));
+  console.log(`OpenAI Codex OAuth readiness: ${formatOAuthStatus(readiness)}`);
+  if (!readiness.ready) {
+    console.error(`  Hint: ${readiness.hint}`);
+    process.exit(2);
+  }
+
+  const parsed = splitProviderModelId(modelId);
+  if (!parsed) {
+    console.error(`  Invalid openai-codex model id: ${modelId}. Use openai-codex:${PILOT_OPENAI_CODEX_MODEL}.`);
+    process.exit(2);
+  }
+  const cache = await readOpenAICodexCacheForCli();
+  const supported = cache?.models.some(model => model.slug === parsed.modelId && model.supported_in_api === true) ?? false;
+  if (!supported) {
+    console.error(
+      `  Model ${parsed.modelId} is not present in the openai-codex API-supported model cache. ` +
+      `Run \`gbrain providers refresh openai-codex\` and confirm ${parsed.modelId} is listed.`,
+    );
+    process.exit(2);
+  }
+  console.log(`  Model cache: ${parsed.modelId} supported_in_api=true`);
+}
+
 async function runExplain(args: string[]): Promise<void> {
   const asJson = args.includes('--json') || args.includes('-j');
 
@@ -288,13 +623,19 @@ async function runExplain(args: string[]): Promise<void> {
     TOGETHER_API_KEY: !!process.env.TOGETHER_API_KEY,
   };
 
-  // Parallel probes for local providers (1s timeout each)
-  const [ollama, lmstudio] = await Promise.all([probeOllama(), probeLMStudio()]);
+  // Parallel probes for local/OAuth providers.
+  const [ollama, lmstudio, oauthReadiness, openaiCodexCache] = await Promise.all([
+    probeOllama(),
+    probeLMStudio(),
+    providerOAuthReadiness(),
+    readOpenAICodexCacheForCli(),
+  ]);
 
   const options: ProviderOption[] = [];
   for (const r of recipes) {
     if (r.touchpoints.embedding && r.touchpoints.embedding.models.length > 0) {
       const m = r.touchpoints.embedding;
+      const oauth = oauthReadiness[r.id];
       options.push({
         id: `${r.id}:${m.models[0]}`,
         touchpoint: 'embedding',
@@ -302,7 +643,12 @@ async function runExplain(args: string[]): Promise<void> {
         dims: m.default_dims,
         cost_per_1m_tokens_usd: m.cost_per_1m_tokens_usd,
         price_last_verified: m.price_last_verified,
-        env_ready: envReady(r) || (r.id === 'ollama' && ollama.models_endpoint_valid === true),
+        env_ready: oauth ? oauth.ready : (envReady(r) || (r.id === 'ollama' && ollama.models_endpoint_valid === true)),
+        ...(oauth ? {
+          auth_status: oauth.status,
+          auth_hint: oauth.hint,
+          models_supported: oauth.models_supported,
+        } : {}),
         tier: r.tier,
         pros: prosFor(r, 'embedding'),
         cons: consFor(r),
@@ -310,13 +656,22 @@ async function runExplain(args: string[]): Promise<void> {
     }
     if (r.touchpoints.expansion) {
       const m = r.touchpoints.expansion;
+      const oauth = oauthReadiness[r.id];
+      const model = r.id === 'openai-codex' && m.models.includes('dynamic')
+        ? pickOpenAICodexModel(openaiCodexCache)
+        : m.models[0];
       options.push({
-        id: `${r.id}:${m.models[0]}`,
+        id: `${r.id}:${model}`,
         touchpoint: 'expansion',
-        model: m.models[0],
+        model,
         cost_per_1m_tokens_usd: m.cost_per_1m_tokens_usd,
         price_last_verified: m.price_last_verified,
-        env_ready: envReady(r),
+        env_ready: oauth ? oauth.ready : envReady(r),
+        ...(oauth ? {
+          auth_status: oauth.status,
+          auth_hint: oauth.hint,
+          models_supported: oauth.models_supported,
+        } : {}),
         tier: r.tier,
         pros: prosFor(r, 'expansion'),
         cons: consFor(r),
@@ -324,14 +679,23 @@ async function runExplain(args: string[]): Promise<void> {
     }
     if (r.touchpoints.chat && r.touchpoints.chat.models.length > 0) {
       const m = r.touchpoints.chat;
+      const oauth = oauthReadiness[r.id];
+      const model = r.id === 'openai-codex' && m.models.includes('dynamic')
+        ? pickOpenAICodexModel(openaiCodexCache)
+        : m.models[0];
       options.push({
-        id: `${r.id}:${m.models[0]}`,
+        id: `${r.id}:${model}`,
         touchpoint: 'chat',
-        model: m.models[0],
+        model,
         cost_per_1m_input_usd: m.cost_per_1m_input_usd,
         cost_per_1m_output_usd: m.cost_per_1m_output_usd,
         price_last_verified: m.price_last_verified,
-        env_ready: envReady(r),
+        env_ready: oauth ? oauth.ready : envReady(r),
+        ...(oauth ? {
+          auth_status: oauth.status,
+          auth_hint: oauth.hint,
+          models_supported: oauth.models_supported,
+        } : {}),
         tier: r.tier,
         pros: prosFor(r, 'chat'),
         cons: consFor(r),
@@ -349,6 +713,7 @@ async function runExplain(args: string[]): Promise<void> {
       ollama: { url: process.env.OLLAMA_BASE_URL ?? 'http://localhost:11434/v1', reachable: ollama.reachable, models_endpoint_valid: ollama.models_endpoint_valid === true },
       lmstudio: { url: process.env.LMSTUDIO_BASE_URL ?? 'http://localhost:1234/v1', reachable: lmstudio.reachable, models_endpoint_valid: lmstudio.models_endpoint_valid === true },
     },
+    oauth_readiness: oauthReadiness,
     options,
     recommended: recommended.id,
     recommended_reason: recommended.reason,
@@ -365,25 +730,26 @@ async function runExplain(args: string[]): Promise<void> {
   console.log('Environment:');
   for (const [k, v] of Object.entries(env_detected)) console.log(`  ${k.padEnd(32)} ${v ? '✓ set' : '✗ not set'}`);
   console.log(`  Ollama @ ${matrix.local_probes.ollama.url}  ${matrix.local_probes.ollama.models_endpoint_valid ? '✓ reachable' : '✗ not detected'}`);
+  console.log(`  OpenAI Codex OAuth              ${formatOAuthStatus(oauthReadiness['openai-codex'])}`);
   console.log('');
   console.log('Embedding options:');
   for (const o of options.filter(x => x.touchpoint === 'embedding')) {
     const cost = o.cost_per_1m_tokens_usd !== undefined ? `$${o.cost_per_1m_tokens_usd}/1M` : '—';
     const dims = o.dims ? `${o.dims}d` : '—';
-    console.log(`  ${o.env_ready ? '✓' : '✗'} ${o.id.padEnd(44)} ${dims.padEnd(8)} ${cost.padEnd(10)} ${o.tier}`);
+    console.log(`  ${o.env_ready ? '✓' : '✗'} ${o.id.padEnd(44)} ${dims.padEnd(8)} ${cost.padEnd(10)} ${o.tier.padEnd(18)} ${optionAuthStatus(o)}`);
   }
   console.log('');
   console.log('Expansion options:');
   for (const o of options.filter(x => x.touchpoint === 'expansion')) {
     const cost = o.cost_per_1m_tokens_usd !== undefined ? `$${o.cost_per_1m_tokens_usd}/1M` : '—';
-    console.log(`  ${o.env_ready ? '✓' : '✗'} ${o.id.padEnd(44)} ${cost.padEnd(10)} ${o.tier}`);
+    console.log(`  ${o.env_ready ? '✓' : '✗'} ${o.id.padEnd(44)} ${cost.padEnd(10)} ${o.tier.padEnd(18)} ${optionAuthStatus(o)}`);
   }
   console.log('');
   console.log('Chat options:');
   for (const o of options.filter(x => x.touchpoint === 'chat')) {
     const inCost = o.cost_per_1m_input_usd !== undefined ? `in $${o.cost_per_1m_input_usd}` : '—';
     const outCost = o.cost_per_1m_output_usd !== undefined ? `out $${o.cost_per_1m_output_usd}` : '—';
-    console.log(`  ${o.env_ready ? '✓' : '✗'} ${o.id.padEnd(44)} ${inCost.padEnd(12)} ${outCost.padEnd(12)} ${o.tier}`);
+    console.log(`  ${o.env_ready ? '✓' : '✗'} ${o.id.padEnd(44)} ${inCost.padEnd(12)} ${outCost.padEnd(12)} ${o.tier.padEnd(18)} ${optionAuthStatus(o)}`);
   }
   console.log('');
   console.log(`Recommended: ${matrix.recommended}`);
@@ -397,6 +763,7 @@ function prosFor(r: Recipe, touchpoint: TouchpointFilter): string[] {
   const out: string[] = [];
   if (touchpoint === 'chat') {
     if (r.id === 'anthropic') out.push('Default subagent driver', 'Prompt-cache support', 'Strong tool calling');
+    else if (r.id === 'openai-codex') out.push('ChatGPT/Codex OAuth', 'Strong tool calling', 'No OpenAI API key for chat-tier calls');
     else if (r.id === 'openai') out.push('Strong tool calling', 'Wide adapter support');
     else if (r.id === 'google') out.push('1M context', 'Cheap');
     else if (r.id === 'deepseek') out.push('25-40x cheaper than Anthropic', 'Strong reasoning');
@@ -407,6 +774,7 @@ function prosFor(r: Recipe, touchpoint: TouchpointFilter): string[] {
   if (r.id === 'openai') out.push('Default', 'High quality', 'Wide compatibility');
   else if (r.id === 'google') out.push('Smaller vectors', 'Matryoshka dim flex');
   else if (r.id === 'anthropic') out.push('Default expansion model', 'Best-in-class reasoning');
+  else if (r.id === 'openai-codex') out.push('ChatGPT/Codex OAuth', 'No OpenAI API key for expansion');
   else if (r.id === 'ollama') out.push('Local', 'Free', 'Private');
   else if (r.id === 'voyage') out.push('Best rerank pairing');
   else if (r.id === 'litellm') out.push('Universal coverage (Bedrock/Vertex/Azure/any)');
